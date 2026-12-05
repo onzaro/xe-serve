@@ -159,7 +159,7 @@ def t2_single_sse():
     })
     assert saw_done, "missing [DONE]"
     content = ""
-    tcs = []
+    tcs = {}  # index -> call rebuilt from its deltas (id and name once, arguments joined), as OpenAI clients do
     finish_reason = None
     has_usage = False
     for c in chunks:
@@ -169,14 +169,22 @@ def t2_single_sse():
             d = ch.get("delta") or {}
             if d.get("content"):
                 content += d["content"]
-            if d.get("tool_calls"):
-                tcs.extend(d["tool_calls"])
+            for tc in d.get("tool_calls") or []:
+                call = tcs.setdefault(tc["index"], {"id": None, "name": None, "arguments": ""})
+                fn = tc.get("function") or {}
+                if tc.get("id"):
+                    assert call["id"] is None, f"id sent twice for index {tc['index']}"
+                    call["id"] = tc["id"]
+                if fn.get("name"):
+                    assert call["name"] is None, f"name sent twice for index {tc['index']}"
+                    call["name"] = fn["name"]
+                call["arguments"] += fn.get("arguments") or ""
             if ch.get("finish_reason") is not None:
                 finish_reason = ch["finish_reason"]
     assert finish_reason == "tool_calls", f"finish_reason={finish_reason} content={content!r}"
-    assert len(tcs) == 1, f"tcs={tcs}"
-    assert tcs[0]["index"] == 0 and tcs[0]["function"]["name"] == "get_weather"
-    args = json.loads(tcs[0]["function"]["arguments"])
+    assert list(tcs) == [0], f"tcs={tcs}"
+    assert tcs[0]["name"] == "get_weather" and str(tcs[0]["id"]).startswith("call_"), f"tcs={tcs}"
+    args = json.loads(tcs[0]["arguments"])
     assert args.get("city", "").lower() == "madrid", f"args={args}"
     assert "<tool_call>" not in content and "<function=" not in content, f"leakage in content: {content!r}"
     assert has_usage, "missing usage chunk"

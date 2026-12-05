@@ -2,7 +2,7 @@
 """What a streaming client sees on the wire, checked without a GPU.
 
 Runs tests/stub_openai_server (real HTTP layer + real tokenizer, scripted tokens) and reads the raw SSE
-lines with their arrival times: keep-alive comments while nothing is sent.
+lines with their arrival times: keep-alive comments while nothing is sent, tool calls as deltas.
 
     g++ -std=c++20 -O2 -Isrc tests/stub_openai_server.cpp src/http_server.cpp src/tokenizer.cpp -pthread -o /tmp/stub_openai_server
     python3 tests/test_sse_stream_stub.py /tmp/stub_openai_server <model dir with tokenizer.json> [port]
@@ -171,6 +171,24 @@ def t2_interval_zero_disables_keep_alive():
     return f"no comment line, longest silence {s.longest_silence:.2f} s"
 
 
+def t3_tool_call_streams_as_deltas():
+    with Stub(XML_CALL, token_ms=3, keep_alive=1):
+        s = Stream(chat())
+    assert len(s.tool_deltas) > 20, f"{len(s.tool_deltas)} tool_calls deltas"
+    first = s.tool_deltas[0][1]
+    assert first["index"] == 0 and first["type"] == "function" and first["id"].startswith("call_"), f"first delta {first}"
+    assert first["function"]["name"] == "write_file", f"first delta {first}"
+    for _, tc in s.tool_deltas[1:]:
+        assert set(tc) == {"index", "function"} and set(tc["function"]) == {"arguments"}, f"later delta {tc}"
+    args = s.joined_arguments()
+    assert json.loads(args) == XML_ARGS, f"joined arguments {args[:200]!r}"
+    assert s.finish_reason == "tool_calls" and s.saw_done
+    assert not s.comments, f"keep-alive sent while tokens were flowing: {s.comments}"
+    span = s.tool_deltas[-1][0] - s.tool_deltas[0][0]
+    assert s.longest_silence < 1.0, f"longest silence {s.longest_silence:.2f} s"
+    return f"{len(s.tool_deltas)} deltas over {span:.1f} s, longest silence {s.longest_silence:.2f} s, arguments rebuild exactly"
+
+
 def t4_keep_alive_while_a_buffered_call_is_generated():
     with Stub(JSON_CALL, token_ms=3, keep_alive=1):
         s = Stream(chat())
@@ -207,13 +225,28 @@ def t6_forced_tool_choice_opens_the_call():
     return f"{len(s.tool_deltas)} deltas, name from the prefill, arguments {s.joined_arguments()}"
 
 
+def t7_call_cut_by_max_tokens_stays_unterminated():
+    with Stub(XML_CALL, keep_alive=1):
+        s = Stream(chat(max_tokens=60))
+    args = s.joined_arguments()
+    assert s.finish_reason == "length", f"finish_reason {s.finish_reason}"
+    assert args.startswith('{"path":"snake.py","content":"def step_0'), f"arguments {args[:80]!r}"
+    try:
+        json.loads(args)
+    except ValueError:
+        return f"finish_reason length, {len(args)} bytes of arguments that are not valid JSON"
+    raise AssertionError("a truncated call produced valid JSON arguments")
+
+
 results = []
 for name, fn in [
     ("T1_keep_alive_while_queued_or_prefilling", t1_keep_alive_while_queued_or_prefilling),
     ("T2_interval_zero_disables_keep_alive", t2_interval_zero_disables_keep_alive),
+    ("T3_tool_call_streams_as_deltas", t3_tool_call_streams_as_deltas),
     ("T4_keep_alive_while_a_buffered_call_is_generated", t4_keep_alive_while_a_buffered_call_is_generated),
     ("T5_non_streaming_response_unchanged", t5_non_streaming_response_unchanged),
     ("T6_forced_tool_choice_opens_the_call", t6_forced_tool_choice_opens_the_call),
+    ("T7_call_cut_by_max_tokens_stays_unterminated", t7_call_cut_by_max_tokens_stays_unterminated),
 ]:
     try:
         info = fn()

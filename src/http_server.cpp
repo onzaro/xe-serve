@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "json_mini.hpp"
+#include "tool_call_parser.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -308,54 +309,6 @@ bool is_tool_tag_token(const std::string& raw) {
     return raw == "<tool_call>" || raw == "</tool_call>";
 }
 
-std::string make_tool_call_id() {
-    static std::atomic<uint64_t> counter{1};
-    uint64_t n = counter.fetch_add(1);
-    uint64_t ts = (uint64_t)std::time(nullptr);
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "call_%llx%04llx", (unsigned long long)(ts & 0xFFFFFFFFULL), (unsigned long long)(n & 0xFFFFULL));
-    return std::string(buf);
-}
-
-struct ToolParamSchema {
-    std::unordered_map<std::string, std::string> param_types;
-};
-
-struct ParsedToolCall {
-    int index = 0;
-    std::string id;
-    std::string name;
-    std::string arguments_json;
-};
-
-struct ToolParseOut {
-    std::string content;
-    std::vector<ParsedToolCall> calls;
-};
-
-std::string ascii_trim(const std::string& in) {
-    size_t a = 0, b = in.size();
-    while (a < b && (in[a] == ' ' || in[a] == '\t' || in[a] == '\r' || in[a] == '\n')) ++a;
-    while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t' || in[b - 1] == '\r' || in[b - 1] == '\n')) --b;
-    return in.substr(a, b - a);
-}
-
-bool is_all_ascii_ws(const std::string& in) {
-    for (char c : in) {
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
-    }
-    return true;
-}
-
-std::string strip_one_outer_newline(const std::string& in) {
-    size_t a = 0, b = in.size();
-    if (a < b && in[a] == '\r') ++a;
-    if (a < b && in[a] == '\n') ++a;
-    if (b > a && in[b - 1] == '\n') --b;
-    if (b > a && in[b - 1] == '\r') --b;
-    return in.substr(a, b - a);
-}
-
 std::string schema_type_of_prop(const JsonVal& prop) {
     if (prop.type != JsonVal::Object || !prop.has("type")) return "";
     const auto& tv = prop.at("type");
@@ -367,221 +320,6 @@ std::string schema_type_of_prop(const JsonVal& prop) {
     }
     return "";
 }
-
-JsonVal coerce_tool_param_value(const std::string& raw, const std::string& declared_type) {
-    JsonVal str_val;
-    str_val.type = JsonVal::String;
-    str_val.str = raw;
-
-    if (declared_type == "string") return str_val;
-
-    std::string trimmed = ascii_trim(raw);
-    if (trimmed.empty()) return str_val;
-
-    auto try_bool = [&](const std::string& t, JsonVal& out_b) -> bool {
-        if (t == "true" || t == "True" || t == "TRUE") {
-            out_b = JsonVal{}; out_b.type = JsonVal::Bool; out_b.b = true; return true;
-        }
-        if (t == "false" || t == "False" || t == "FALSE") {
-            out_b = JsonVal{}; out_b.type = JsonVal::Bool; out_b.b = false; return true;
-        }
-        return false;
-    };
-
-    if (!declared_type.empty()) {
-        JsonVal parsed;
-        if (declared_type == "boolean" && try_bool(trimmed, parsed)) return parsed;
-        if (declared_type == "null" && (trimmed == "null" || trimmed == "None")) {
-            return JsonVal{};
-        }
-        if (JsonParser::try_parse_strict(trimmed, parsed)) {
-            if ((declared_type == "integer" || declared_type == "number") && parsed.type == JsonVal::Number) return parsed;
-            if (declared_type == "boolean" && parsed.type == JsonVal::Bool) return parsed;
-            if (declared_type == "array" && parsed.type == JsonVal::Array) return parsed;
-            if (declared_type == "object" && parsed.type == JsonVal::Object) return parsed;
-            if (declared_type == "null" && parsed.type == JsonVal::Null) return parsed;
-        }
-        return str_val;
-    }
-
-    // Untyped parameter: parse clean JSON / Python booleans, null, objects, arrays, and numbers
-    JsonVal bval;
-    if (try_bool(trimmed, bval)) return bval;
-    if (trimmed == "null" || trimmed == "None") return JsonVal{};
-    char c0 = trimmed[0];
-    if (c0 == '{' || c0 == '[' || c0 == '-' || (c0 >= '0' && c0 <= '9')) {
-        JsonVal parsed;
-        if (JsonParser::try_parse_strict(trimmed, parsed) && parsed.type != JsonVal::String) {
-            return parsed;
-        }
-    }
-    return str_val;
-}
-
-bool parse_tool_call_body(const std::string& body,
-                          const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                          ParsedToolCall& out) {
-    // Format 1: Qwen4 XML (<function=name><parameter=k>v</parameter></function>)
-    size_t fn_pos = body.find("<function=");
-    if (fn_pos != std::string::npos) {
-        size_t fn_gt = body.find('>', fn_pos + 10);
-        if (fn_gt == std::string::npos) return false;
-        std::string fn_name = ascii_trim(body.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
-        if (fn_name.empty()) return false;
-
-        size_t fn_end = body.find("</function>", fn_gt + 1);
-        std::string inner = (fn_end == std::string::npos)
-                                ? body.substr(fn_gt + 1)
-                                : body.substr(fn_gt + 1, fn_end - (fn_gt + 1));
-
-        const ToolParamSchema* schema = nullptr;
-        auto sit = schemas.find(fn_name);
-        if (sit != schemas.end()) schema = &sit->second;
-
-        JsonVal args_obj;
-        args_obj.type = JsonVal::Object;
-        size_t cur = 0;
-        while (true) {
-            size_t p_pos = inner.find("<parameter=", cur);
-            if (p_pos == std::string::npos) break;
-            size_t p_gt = inner.find('>', p_pos + 11);
-            if (p_gt == std::string::npos) break;
-            std::string pname = ascii_trim(inner.substr(p_pos + 11, p_gt - (p_pos + 11)));
-            size_t p_end = inner.find("</parameter>", p_gt + 1);
-            if (p_end == std::string::npos) break;
-            std::string raw_val = strip_one_outer_newline(inner.substr(p_gt + 1, p_end - (p_gt + 1)));
-            std::string declared;
-            if (schema) {
-                auto pit = schema->param_types.find(pname);
-                if (pit != schema->param_types.end()) declared = pit->second;
-            }
-            if (!pname.empty()) {
-                args_obj.obj[pname] = coerce_tool_param_value(raw_val, declared);
-            }
-            cur = p_end + 12;
-        }
-        out.name = std::move(fn_name);
-        out.arguments_json = json_stringify(args_obj);
-        return true;
-    }
-
-    // Format 2: Qwen3 / Hermes JSON ({"name": "...", "arguments": {...}})
-    std::string trimmed = ascii_trim(body);
-    if (!trimmed.empty() && trimmed[0] == '{') {
-        JsonVal jv;
-        if (!JsonParser::try_parse_strict(trimmed, jv) || jv.type != JsonVal::Object) return false;
-        if (!jv.has("name") || jv.at("name").type != JsonVal::String || jv.at("name").str.empty()) return false;
-        out.name = jv.at("name").str;
-        if (!jv.has("arguments") || jv.at("arguments").type == JsonVal::Null) {
-            out.arguments_json = "{}";
-        } else if (jv.at("arguments").type == JsonVal::Object) {
-            out.arguments_json = json_stringify(jv.at("arguments"));
-        } else if (jv.at("arguments").type == JsonVal::String) {
-            std::string astr = ascii_trim(jv.at("arguments").str);
-            JsonVal parsed_args;
-            if (astr.empty()) {
-                out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args) && parsed_args.type == JsonVal::Object) {
-                out.arguments_json = json_stringify(parsed_args);
-            } else {
-                out.arguments_json = jv.at("arguments").str;
-            }
-        } else {
-            out.arguments_json = json_stringify(jv.at("arguments"));
-        }
-        return true;
-    }
-    return false;
-}
-
-class ToolCallStreamParser {
-public:
-    explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas)
-        : schemas_(schemas) {}
-
-    ToolParseOut push(const std::string& text) {
-        ToolParseOut out;
-        if (text.empty()) return out;
-        hold_ += text;
-        static const std::string kOpen = "<tool_call>";
-        static const std::string kClose = "</tool_call>";
-
-        while (true) {
-            if (!in_call_) {
-                size_t pos = hold_.find(kOpen);
-                if (pos != std::string::npos) {
-                    std::string pre = hold_.substr(0, pos);
-                    if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
-                        out.content += pre;
-                    }
-                    hold_.erase(0, pos + kOpen.size());
-                    in_call_ = true;
-                    continue;
-                }
-                // If we already emitted a tool call and only whitespace has arrived since,
-                // buffer it briefly so `</tool_call>\n<tool_call>` does not leak "\n" into content.
-                if (next_index_ > 0 && is_all_ascii_ws(hold_)) {
-                    break;
-                }
-                size_t keep = 0;
-                for (size_t k = std::min(hold_.size(), kOpen.size() - 1); k > 0; --k) {
-                    if (hold_.compare(hold_.size() - k, k, kOpen, 0, k) == 0) { keep = k; break; }
-                }
-                if (hold_.size() > keep) {
-                    out.content += hold_.substr(0, hold_.size() - keep);
-                    hold_.erase(0, hold_.size() - keep);
-                }
-                break;
-            } else {
-                size_t pos = hold_.find(kClose);
-                if (pos != std::string::npos) {
-                    std::string body = hold_.substr(0, pos);
-                    hold_.erase(0, pos + kClose.size());
-                    in_call_ = false;
-                    ParsedToolCall tc;
-                    if (parse_tool_call_body(body, schemas_, tc)) {
-                        tc.index = next_index_++;
-                        tc.id = make_tool_call_id();
-                        out.calls.push_back(std::move(tc));
-                    } else {
-                        out.content += kOpen + body + kClose;
-                    }
-                    continue;
-                }
-                break;
-            }
-        }
-        return out;
-    }
-
-    ToolParseOut finish() {
-        ToolParseOut out;
-        if (in_call_) {
-            ParsedToolCall tc;
-            if (hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
-                tc.index = next_index_++;
-                tc.id = make_tool_call_id();
-                out.calls.push_back(std::move(tc));
-            } else {
-                out.content += "<tool_call>" + hold_;
-            }
-            hold_.clear();
-            in_call_ = false;
-        } else if (!hold_.empty()) {
-            if (!(next_index_ > 0 && is_all_ascii_ws(hold_))) {
-                out.content += hold_;
-            }
-            hold_.clear();
-        }
-        return out;
-    }
-
-private:
-    const std::unordered_map<std::string, ToolParamSchema>& schemas_;
-    bool in_call_ = false;
-    std::string hold_;
-    int next_index_ = 0;
-};
 
 bool parse_tools_and_choice(const JsonVal& jbody,
                             bool is_chat,
@@ -754,6 +492,17 @@ std::string format_tool_call_json(const ParsedToolCall& tc, bool include_index) 
     out += "\"id\":" + json_escape(tc.id) +
            ",\"type\":\"function\",\"function\":{\"name\":" + json_escape(tc.name) +
            ",\"arguments\":" + json_escape(tc.arguments_json) + "}}";
+    return out;
+}
+
+std::string format_tool_call_delta_json(const ToolCallDelta& d) {
+    std::string out = "{\"index\":" + std::to_string(d.index) + ",";
+    if (d.first) {
+        out += "\"id\":" + json_escape(d.id) + ",\"type\":\"function\",\"function\":{\"name\":" + json_escape(d.name) + ",";
+    } else {
+        out += "\"function\":{";
+    }
+    out += "\"arguments\":" + json_escape(d.arguments) + "}}";
     return out;
 }
 
@@ -1269,11 +1018,9 @@ int run_openai_http_server(
                 Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
                 Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
                 StopStringFilter stop_filter(greq.stop_strings);
-                ToolCallStreamParser tool_parser(tool_schemas);
-                if (tools_enabled) {
-                    const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, chat_opt);
-                    if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
-                }
+                // Streamed responses get tool calls as deltas while they are generated; a non-streamed
+                // response is assembled from the complete calls, as before.
+                ToolCallStreamParser tool_parser(tool_schemas, /*stream_deltas=*/stream);
 
                 std::string full_reasoning;
                 std::string full_content;
@@ -1335,16 +1082,18 @@ int run_openai_http_server(
                     return true;
                 };
 
-                auto emit_tool_calls = [&](const std::vector<ParsedToolCall>& calls) -> bool {
-                    for (const auto& tc : calls) {
-                        all_tool_calls.push_back(tc);
-                        if (!stream) continue;
+                // Complete calls are kept for finish_reason and for the non-streamed message. On a stream
+                // the client gets the deltas: the first one of a call carries id, type and name, the
+                // following ones only a fragment of the arguments string (OpenAI streaming format).
+                auto emit_tool_out = [&](const ToolParseOut& out) -> bool {
+                    for (const auto& tc : out.calls) all_tool_calls.push_back(tc);
+                    for (const auto& d : out.deltas) {
                         std::string sse =
                             "data: {\"id\":" + json_escape(req_id) +
                             ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                             ",\"model\":" + json_escape(cfg.model_id) +
                             ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[" +
-                            format_tool_call_json(tc, /*include_index=*/true) +
+                            format_tool_call_delta_json(d) +
                             "]},\"finish_reason\":null}]}\n\n";
                         if (!send_str(cfd, sse)) {
                             client_disconnected = true;
@@ -1362,9 +1111,15 @@ int run_openai_http_server(
                     }
                     ToolParseOut out = tool_parser.push(safe);
                     if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
-                    if (!out.calls.empty() && !emit_tool_calls(out.calls)) return false;
-                    return true;
+                    return emit_tool_out(out);
                 };
+
+                if (tools_enabled) {
+                    // A forced tool_choice starts the assistant turn inside a call: the parser has to see
+                    // that text too, and on a stream it already yields the delta that opens the call.
+                    const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, chat_opt);
+                    if (!tc_prefill.empty() && !emit_tool_out(tool_parser.push(tc_prefill))) return;
+                }
 
                 // P1-7: Split reasoning BEFORE stop-string filtering so stop strings only match visible content!
                 auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
@@ -1453,7 +1208,7 @@ int run_openai_http_server(
                     if (tools_enabled && !client_disconnected) {
                         ToolParseOut fin = tool_parser.finish();
                         if (!fin.content.empty()) emit_delta(ReasoningDelta{"", fin.content});
-                        if (!fin.calls.empty()) emit_tool_calls(fin.calls);
+                        emit_tool_out(fin);
                     }
                 }
 
