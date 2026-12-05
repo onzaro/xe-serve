@@ -1280,6 +1280,23 @@ int run_openai_http_server(
                 std::vector<ParsedToolCall> all_tool_calls;
                 bool client_disconnected = false;
 
+                // SSE keep-alive: a comment line when the stream has sent nothing for the configured time
+                // (request queued, prefilling, or generating text that is held back). Comment lines are
+                // ignored by SSE clients but reset their idle timers. Called from the two places that
+                // run on this thread while a request is alive: the abort probe and the token callback.
+                auto last_write = std::chrono::steady_clock::now();
+                auto keep_alive_ok = [&]() -> bool {
+                    if (!stream || cfg.sse_keep_alive_interval <= 0) return true;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last_write < std::chrono::seconds(cfg.sse_keep_alive_interval)) return true;
+                    if (!send_str(cfd, ": keep-alive\n\n")) {
+                        client_disconnected = true;
+                        return false;
+                    }
+                    last_write = now;
+                    return true;
+                };
+
                 auto emit_delta = [&](const ReasoningDelta& d) -> bool {
                     if (d.reasoning.empty() && d.content.empty()) return true;
                     full_reasoning += d.reasoning;
@@ -1314,6 +1331,7 @@ int run_openai_http_server(
                         client_disconnected = true;
                         return false;
                     }
+                    last_write = std::chrono::steady_clock::now();
                     return true;
                 };
 
@@ -1332,6 +1350,7 @@ int run_openai_http_server(
                             client_disconnected = true;
                             return false;
                         }
+                        last_write = std::chrono::steady_clock::now();
                     }
                     return true;
                 };
@@ -1375,13 +1394,14 @@ int run_openai_http_server(
                     return false;
                 };
                 // Backends poll this while a slot is queued or prefilling (before any token exists).
-                greq.abort_probe = [&]() { return stop_requested() || peer_disconnected(); };
+                greq.abort_probe = [&]() { return stop_requested() || peer_disconnected() || !keep_alive_ok(); };
 
                 GenerateStats stats;
                 try {
                     stats = generate_fn(greq, [&](int32_t tid) -> bool {
                         if (stop_requested()) return false;
                         if ((++cb_tok_count & 3) == 0 && peer_disconnected()) return false;
+                        if (!keep_alive_ok()) return false;
                         std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
                         const bool keep_reason = is_reasoning_tag_token(raw_tok);
                         const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok);

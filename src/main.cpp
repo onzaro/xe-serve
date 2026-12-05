@@ -2766,7 +2766,7 @@ static void print_usage() {
         "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-head] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
-        "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
+        "           [--cors-origin <origin>] [--sse-keep-alive-interval N] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -2797,6 +2797,7 @@ static int run_main(int argc, char** argv) {
     std::string served_model_name;
     std::string host = "127.0.0.1";
     std::string cors_origin;
+    int sse_keep_alive_interval = 15; // seconds of silence before a streaming response gets an SSE comment line; 0 = off
     bool explicit_kernels = false;
     int port = 8000;
     int device_idx = 0;
@@ -2856,6 +2857,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "--version" || a == "-V") { std::printf("xe-serve 0.4.2\n"); return 0; }
         else if (a == "--list-devices") { xe2::L0Runtime::list_devices(); return 0; }
         else if (a == "--cors-origin") cors_origin = next_val(a, i);
+        else if (a == "--sse-keep-alive-interval") sse_keep_alive_interval = parse_int(a, next_val(a, i));
         else if (a == "serve" && i == 1) serve_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--host") host = next_val(a, i);
@@ -2924,6 +2926,8 @@ static int run_main(int argc, char** argv) {
     if (dflash_k < 1 || dflash_k > 7) throw std::runtime_error("--dflash-k must be in 1..7");
     if (set_dflash_k && dflash_dir.empty()) throw std::runtime_error("--dflash-k needs --dflash <drafter_dir>");
     if (!dflash_vocab_map.empty() && dflash_dir.empty()) throw std::runtime_error("--dflash-vocab-map needs --dflash <drafter_dir>");
+    if (sse_keep_alive_interval < 0)
+        throw std::runtime_error("--sse-keep-alive-interval must be >= 0 (seconds; 0 disables SSE keep-alive comments)");
     if (max_concurrent < 1 || max_concurrent > 8)
         throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
     if (serve_mode) xe2::check_for_updates_async("0.4.2", check_updates);
@@ -3136,6 +3140,7 @@ static int run_main(int argc, char** argv) {
         if (serve_mode) {
             HttpServerConfig hcfg;
             hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
+            hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
             hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hcfg.model_family = model_type;
             hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(tp_size) + " (TP=" + std::to_string(tp_size) + ")";
@@ -3184,6 +3189,7 @@ static int run_main(int argc, char** argv) {
         hc.host = host;
         hc.port = port;
         hc.cors_origin = cors_origin;
+        hc.sse_keep_alive_interval = sse_keep_alive_interval;
         hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
         hc.model_family = model_type;
         hc.device_name = l0.device_name_;

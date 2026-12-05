@@ -47,6 +47,10 @@ struct HttpServerConfig {
     int max_concurrent = 1;
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
+    // Seconds a streaming response may stay silent before an SSE comment line (": keep-alive") is sent,
+    // so clients and proxies with an idle timeout do not drop a request that is queued, prefilling or
+    // generating something that is not sent yet. 0 disables it.
+    int sse_keep_alive_interval = 15;
 };
 
 int run_openai_http_server(
